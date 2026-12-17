@@ -1,0 +1,86 @@
+name: build
+
+on:
+  push:
+    tags: ["v*"]
+
+concurrency:
+  group: build-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - name: build, test and fuzz the module
+        env:
+          TOKEN: ${{ github.token }}
+          SERVER: ${{ github.server_url }}
+          REPO: ${{ github.repository }}
+          SHA: ${{ github.sha }}
+          REF: ${{ github.ref }}
+          FUZZ_ITERS: "5000"
+        run: |
+          set -eu
+          auth="Authorization: token $TOKEN"
+          work=$(mktemp -d)
+          trap 'rm -rf "$work"' EXIT
+          git init -q "$work/git"
+          git -C "$work/git" -c http.extraHeader="$auth" fetch -q --depth 1 "$SERVER/$REPO.git" "$REF"
+          head=$(git -C "$work/git" rev-parse FETCH_HEAD^{commit})
+          if [ "$head" != "$SHA" ]; then
+            echo "$REF moved to $head, the newer push builds it"
+            exit 0
+          fi
+          mkdir "$work/src" "$work/out"
+          umask 022
+          git -C "$work/git" archive FETCH_HEAD | tar -x --no-same-permissions -C "$work/src"
+          epoch=$(git -C "$work/git" log -1 --format=%ct FETCH_HEAD)
+          seed=$(od -An -N4 -tu4 /dev/urandom | tr -d ' ')
+          echo "fuzz seed $seed, $FUZZ_ITERS runs per target"
+          docker buildx build --progress=plain --provenance=false \
+            -f "$work/src/module.Dockerfile" \
+            --build-arg FUZZ_SEED="$seed" \
+            --build-arg FUZZ_ITERS="$FUZZ_ITERS" \
+            --build-arg SOURCE_DATE_EPOCH="$epoch" \
+            --build-arg COMMIT="$SHA" \
+            --build-arg REPO="$REPO" \
+            --output "type=local,dest=$work/out" "$work/src"
+          grep -E '^==== ' "$work/out/tests.log"
+          cat "$work/out/manifest"
+          case "$REF" in refs/tags/v*) ;; *) echo "not a release tag: $REF" >&2; exit 1 ;; esac
+          tag=${REF#refs/tags/}
+          version=$(sed -n 's/^#define MODULE_VERSION *"\([^"+]*\).*/\1/p' "$work/src/src/moduleconfig.h")
+          [ "$tag" = "v$version" ] || { echo "tag $tag does not match MODULE_VERSION $version" >&2; exit 1; }
+          case "$tag" in *-*) pre=true ;; *) pre=false ;; esac
+          api="$SERVER/api/v1/repos/$REPO"
+          existing=$(curl -fsS -H "$auth" "$api/releases/tags/$tag" 2>/dev/null || true)
+          if [ -n "$existing" ] && ! printf '%s' "$existing" | python3 -c 'import json, sys; sys.exit(0 if json.load(sys.stdin)["draft"] else 1)'; then
+            echo "release for $tag is already published" >&2
+            exit 1
+          fi
+          body="fuzz seed $seed, $FUZZ_ITERS runs per target"
+          rid=$(curl -fsS -H "$auth" "$api/releases?draft=true&limit=50" | TAG="$tag" python3 -c '
+          import json, os, sys
+          for r in json.load(sys.stdin):
+              if r["tag_name"] == os.environ["TAG"] and r["draft"]:
+                  if r["assets"]:
+                      sys.exit("draft for %s already has assets" % r["tag_name"])
+                  print(r["id"])
+                  break
+          ')
+          if [ -n "$rid" ]; then
+            echo "using draft $rid created by release.sh"
+            curl -fsS -o /dev/null -H "$auth" -H "Content-Type: application/json" -X PATCH "$api/releases/$rid" -d "{\"body\":\"$body\"}"
+          else
+            echo "no draft for $tag, creating one"
+            rid=$(curl -fsS -H "$auth" -H "Content-Type: application/json" -X POST "$api/releases" \
+              -d "{\"tag_name\":\"$tag\",\"name\":\"$tag\",\"draft\":true,\"prerelease\":$pre,\"body\":\"$body\"}" \
+              | sed -n 's/^{"id":\([0-9]*\).*/\1/p')
+          fi
+          [ -n "$rid" ] || { echo "cannot find or create the draft release" >&2; exit 1; }
+          package="mariadb-amxx-$tag.tar.gz"
+          for f in "$package" manifest tests.log; do
+            curl -fsS -o /dev/null -H "$auth" -F "attachment=@$work/out/$f" "$api/releases/$rid/assets?name=$f"
+          done
+          echo "draft release $tag ready, waiting for the signature from release.sh"

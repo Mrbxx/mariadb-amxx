@@ -1,0 +1,10 @@
+{
+	global:
+		AMXX_*;
+		GiveFnptrsToDll;
+		Meta_Query;
+		Meta_Attach;
+		Meta_Detach;
+	local:
+		*;
+};
